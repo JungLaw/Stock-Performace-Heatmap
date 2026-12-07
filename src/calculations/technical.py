@@ -1488,6 +1488,303 @@ class DatabaseIntegratedTechnicalCalculator:
 
 
     @staticmethod
+    def _build_willr_momentum_events(values, dates):
+        """Dated recognition only; NaN interrupts an episode. No scoring."""
+        events = {}
+        for direction in ("Bullish", "Bearish"):
+            bullish = direction == "Bullish"
+
+            def extreme(v):
+                return v < -80.0 if bullish else v > -20.0
+
+            def advances(a, b):
+                # Compare original values; do not reflect around -50.
+                return a > b if bullish else a < b
+
+            active = None
+            for i, value in enumerate(values):
+                if not np.isfinite(value) or not -100.0 <= value <= 0.0:
+                    active = None
+                    continue
+                if extreme(value):
+                    active = {"origin": i, "stage": "Extreme"}
+                    continue
+                if active is None or i - active["origin"] > 20:
+                    active = None
+                    continue
+                stage = active["stage"]
+                developing = False
+                confirmed = False
+                if stage == "Extreme":
+                    active.update(stage="Reaction", exit=i, reaction=i)
+                elif stage == "Reaction":
+                    reaction = values[active["reaction"]]
+                    if advances(value, reaction):
+                        active["reaction"] = i
+                    elif advances(reaction, value):
+                        active.update(stage="Retest", retest=i)
+                elif stage == "Retest":
+                    retest = values[active["retest"]]
+                    if advances(retest, value):
+                        active["retest"] = i
+                    elif advances(value, retest):
+                        active.update(stage="Developed", turn=i)
+                        developing = True
+                        confirmed = advances(value, values[active["reaction"]])
+                elif stage == "Developed":
+                    # Retain the original dated failed retest until expiry,
+                    # same-side extreme re-entry, or strict structural break.
+                    confirmed = advances(value, values[active["reaction"]])
+                if developing or confirmed:
+                    event = {
+                        "direction": direction,
+                        "status": "Confirmed" if confirmed else "Developing",
+                        "event_date": dates[i],
+                        "event_value": float(value),
+                        "origin_age": i - active["origin"],
+                        "boundary": -80.0 if bullish else -20.0,
+                    }
+                    for field in ("origin", "exit", "reaction", "retest", "turn"):
+                        pos = active[field]
+                        event[f"{field}_date"] = dates[pos]
+                        event[f"{field}_value"] = float(values[pos])
+                    if confirmed:
+                        event["breakout_pps"] = float(value - values[active["reaction"]])
+                    events.setdefault(i, []).append(event)
+                    if confirmed:
+                        active = None
+        return events
+
+    @staticmethod
+    def _build_willr_event_context(df_ind: pd.DataFrame) -> Dict[str, Dict[Any, Any]]:
+        """WILLR-only full-history evidence; never modify values or scores.
+
+        Rule facts use original observed rows (matching DSL window semantics).
+        Secondary events use contiguous, numerically verified trading sessions.
+        Price-adjustment provenance is not certified by formula agreement.
+        """
+        periods = [n for n in (5, 14, 20) if f"WILLR_{n}" in df_ind.columns]
+        if not periods or df_ind.empty:
+            return {}
+        df = df_ind.sort_index()
+        if not isinstance(df.index, pd.DatetimeIndex) or df.index.hasnans:
+            return {}
+        days = df.index.tz_localize(None).normalize()
+        if days.has_duplicates:
+            return {}
+        expected = pd.DatetimeIndex([
+            d for d in pd.date_range(days[0], days[-1], freq="D")
+            if is_us_trading_day(d.to_pydatetime())
+        ])
+        if not days.isin(expected).all():
+            # Do not silently treat an unexpected date as an expected session.
+            return {}
+        date_labels = [d.date().isoformat() for d in expected]
+        locations = expected.get_indexer(days)
+        actual_dates = [d.date().isoformat() for d in days]
+
+        def numeric(name):
+            if name not in df.columns:
+                return pd.Series(np.nan, index=df.index, dtype="float64")
+            return pd.to_numeric(df[name], errors="coerce").astype("float64")
+
+        def grid(series):
+            return pd.Series(series.to_numpy(), index=days).reindex(expected)
+
+        def finite(value):
+            return float(value) if np.isfinite(value) else None
+
+        def bounded(value):
+            return np.isfinite(value) and -100.0 <= value <= 0.0
+
+        def point(series, i):
+            return finite(series.iloc[i]) if i >= 0 else None
+
+        def direction(now, old):
+            if now is None or old is None:
+                return "Unavailable"
+            return "Rising" if now > old else "Falling" if now < old else "Unchanged"
+
+        def extreme_date(series, boundary, i, period):
+            # Called only for a complete, numerically verified range. Match
+            # the exact High/Low and use the latest session when prices tie.
+            start = i - period + 1
+            if start < 0 or boundary is None:
+                return None
+            matches = np.flatnonzero(series.iloc[start:i + 1].to_numpy() == boundary)
+            return date_labels[start + int(matches[-1])] if matches.size else None
+
+        # Exactly the price/High/Low column-selection convention used by the
+        # preprocessor. No basis conversion, data fetch, or persistence.
+        price_basis = "Adj Close" if "Adj Close" in df.columns else "Close"
+        close = grid(numeric(price_basis))
+        high = grid(numeric("High" if "High" in df.columns else "high"))
+        low = grid(numeric("Low" if "Low" in df.columns else "low"))
+        volume = grid(numeric("Volume" if "Volume" in df.columns else "volume"))
+        volume = volume.where(np.isfinite(volume) & (volume >= 0.0))
+        close = close.where(np.isfinite(close) & (close > 0.0))
+        daily_valid = (
+            np.isfinite(high) & np.isfinite(low) & close.notna()
+            & (low > 0.0) & (high >= low) & (close >= low) & (close <= high)
+        )
+        # A corporate-action row is not by itself proof of incompatible bases.
+        # The existing dataframe has no reliable per-row adjustment provenance.
+        output = {}
+        for period in periods:
+            key = f"WILLR_{period}"
+            raw = numeric(key)
+            observed = raw.to_numpy()
+            raw_grid = grid(raw)
+            valid_value = np.isfinite(raw_grid) & raw_grid.between(-100.0, 0.0)
+            roll_high = high.where(daily_valid).rolling(period, min_periods=period).max()
+            roll_low = low.where(daily_valid).rolling(period, min_periods=period).min()
+            width = roll_high - roll_low
+            reconstructed = -100.0 * (roll_high - close) / width.where(width > 0.0)
+            # Tolerance is only for independent formula agreement, never for
+            # thresholds, comparisons, directions, or event boundaries.
+            range_valid = valid_value & (width > 0.0) & np.isclose(
+                raw_grid, reconstructed, rtol=1e-9, atol=1e-8,
+                equal_nan=False,
+            )
+            event_values = raw_grid.where(range_valid).to_numpy(dtype="float64")
+            momentum = DatabaseIntegratedTechnicalCalculator._build_willr_momentum_events(
+                event_values, date_labels
+            )
+            records = {}
+            by_pos = {int(pos): j for j, pos in enumerate(locations)}
+            valid_run = 0
+            prior_zone = None
+            duration = 0
+            duration_at_least = False
+            last_extreme = {"Oversold": None, "Overbought": None}
+            for i, value in enumerate(event_values):
+                j = by_pos.get(i)
+                prev = event_values[i - 1] if i else np.nan
+                if not bounded(value):
+                    valid_run = 0
+                    prior_zone, duration, duration_at_least = None, 0, False
+                    last_extreme = {"Oversold": None, "Overbought": None}
+                    zone_record = None
+                else:
+                    valid_run += 1
+                    zone = "Oversold" if value < -80.0 else "Overbought" if value > -20.0 else None
+                    old_zone, old_duration, old_lower_bound = prior_zone, duration, duration_at_least
+                    transitions = []
+                    if bounded(prev) and old_zone is not None and zone != old_zone:
+                        transitions.append({"kind": "Exit", "zone": old_zone,
+                                            "duration": old_duration, "at_least": old_lower_bound})
+                    if zone is None:
+                        duration, duration_at_least = 0, False
+                    elif zone == old_zone:
+                        duration += 1
+                    else:
+                        duration, duration_at_least = 1, not bounded(prev)
+                        if bounded(prev):
+                            origin = last_extreme[zone]
+                            reentry = origin is not None and i - origin <= 20
+                            transition = {"kind": "Reentry" if reentry else "Entry", "zone": zone}
+                            if reentry:
+                                transition.update(previous_extreme_date=date_labels[origin],
+                                                  sessions_outside=i - origin - 1)
+                            transitions.append(transition)
+                    if zone is not None:
+                        last_extreme[zone] = i
+                        opposite = "Overbought" if zone == "Oversold" else "Oversold"
+                        last_extreme[opposite] = None
+                    prior_zone = zone
+                    zone_record = {"zone": zone, "duration": duration if zone else None,
+                                   "at_least": duration_at_least, "transitions": transitions}
+                if j is None:
+                    continue
+                current = finite(observed[j])
+                previous = point(raw_grid, i - 1)
+                if previous is not None and not bounded(previous):
+                    previous = None
+                prior = previous if current is not None and bounded(current) else None
+                evidence = {
+                    "schema_version": 1, "period": period, "date": actual_dates[j],
+                    "value": current, "prior_value": prior,
+                    "prior_date": date_labels[i - 1] if prior is not None and i else None,
+                    "price_basis": price_basis, "price_basis_status": "Unverified",
+                    "price_current": point(close, i), "price_prior": point(close, i - 1),
+                    "volume_current": point(volume, i), "volume_prior": point(volume, i - 1),
+                    "range_valid": bool(range_valid.iloc[i]),
+                    "prior_range_valid": bool(i and range_valid.iloc[i - 1]),
+                    "midpoint_evaluable": valid_run >= 21,
+                    "midpoint": None, "momentum_failure": None,
+                    "momentum_history_complete": valid_run >= 21,
+                    "extreme_zone": zone_record, "alignment": None,
+                    "rule_history": [finite(x) for x in observed[max(0, j - 3):j + 1]],
+                    "rule_history_dates": actual_dates[max(0, j - 3):j + 1],
+                    "rule_prior_value": finite(observed[j - 1]) if j else None,
+                    "rule_prior_date": actual_dates[j - 1] if j else None,
+                }
+                # Match count_below's observed-row windows, while separating
+                # actual counts from the helper's incomplete-history zero.
+                if period in (14, 20):
+                    for length, threshold in ((2, -90.0 if period == 14 else -85.0), (4, -90.0)):
+                        window = observed[max(0, j - length + 1):j + 1]
+                        complete = len(window) == length and bool(np.isfinite(window).all())
+                        evidence[f"count{length}"] = int((window < threshold).sum()) if complete else None
+                        evidence[f"count{length}_complete"] = complete
+                        evidence[f"count{length}_known_below"] = int((np.isfinite(window) & (window < threshold)).sum())
+                        evidence[f"count{length}_valid_observations"] = int(np.isfinite(window).sum())
+                        evidence[f"count{length}_threshold"] = threshold
+                if evidence["range_valid"]:
+                    evidence.update(range_high=point(roll_high, i), range_low=point(roll_low, i))
+                    evidence.update(
+                        range_high_date=extreme_date(high, evidence["range_high"], i, period),
+                        range_low_date=extreme_date(low, evidence["range_low"], i, period),
+                    )
+                if evidence["prior_range_valid"]:
+                    evidence.update(prior_range_high=point(roll_high, i - 1),
+                                    prior_range_low=point(roll_low, i - 1))
+                    evidence.update(
+                        prior_range_high_date=extreme_date(high, evidence["prior_range_high"], i - 1, period),
+                        prior_range_low_date=extreme_date(low, evidence["prior_range_low"], i - 1, period),
+                    )
+                if evidence["range_valid"] and evidence["prior_range_valid"]:
+                    wd = direction(current, prior)
+                    pdirection = direction(evidence["price_current"], evidence["price_prior"])
+                    relation = (
+                        "Opposing" if {wd, pdirection} == {"Rising", "Falling"}
+                        else "Aligned" if wd == pdirection and wd != "Unchanged"
+                        else "Unchanged" if wd == pdirection else "One unchanged"
+                    )
+                    evidence["alignment"] = {"relation": relation, "willr_direction": wd,
+                                             "price_direction": pdirection}
+                if valid_run >= 21:
+                    bullish = prev <= -50.0 and value > -50.0
+                    bearish = prev >= -50.0 and value < -50.0
+                    if bullish or bearish:
+                        candidates = [k for k in range(i - 20, i)
+                                      if (event_values[k] < -80.0 if bullish else event_values[k] > -20.0)]
+                        if candidates:
+                            origin = candidates[-1]
+                            earlier_crosses = [k for k in range(origin + 1, i)
+                                               if (event_values[k-1] <= -50.0 and event_values[k] > -50.0
+                                                   if bullish else event_values[k-1] >= -50.0 and event_values[k] < -50.0)]
+                            opposite = [k for k in range(origin + 1, i)
+                                        if (event_values[k] > -20.0 if bullish else event_values[k] < -80.0)]
+                            evidence["midpoint"] = {
+                                "direction": "Bullish" if bullish else "Bearish",
+                                "event_date": date_labels[i], "prior_value": float(prev), "value": float(value),
+                                "origin_date": date_labels[origin], "origin_value": float(event_values[origin]),
+                                "origin_age": i - origin,
+                                "prior_cross_date": date_labels[earlier_crosses[-1]] if earlier_crosses else None,
+                                "opposite_extreme_date": date_labels[opposite[-1]] if opposite else None,
+                                "context": "Intervening extreme" if opposite else "Repeated" if earlier_crosses else "Fresh",
+                            }
+                dated = momentum.get(i, [])
+                # Opposing events should be impossible; do not invent precedence.
+                if len(dated) == 1:
+                    evidence["momentum_failure"] = dated[0]
+                records[df.index[j]] = evidence
+            output[key] = records
+        return output
+
+
+    @staticmethod
     def _build_roc_event_context(df_ind: pd.DataFrame) -> Dict[str, Dict[str, Any]]:
         """Full-history ROC evidence; never changes classifier scores.
 
@@ -4144,6 +4441,9 @@ class DatabaseIntegratedTechnicalCalculator:
         # Consumers receive dated facts only; classification remains unchanged.
         roc_context_by_display_key = self._build_roc_event_context(df_ind)
 
+        # WILLR facts precede presentation-window selection.
+        willr_context_by_display_key = self._build_willr_event_context(df_ind)
+
         # MFI structural events are derived once on the full chronological
         # history; visible-window subsetting and scoring remain unchanged.
         mfi_divergence_by_display_key: Dict[str, Dict[str, Any]] = {}
@@ -5511,6 +5811,25 @@ class DatabaseIntegratedTechnicalCalculator:
                 # upstream semantic state/direction strings.
                 extras: Dict[str, Any] = {}
 
+                if eng_name == "Williams_R":
+                    facts = willr_context_by_display_key.get(display_key, {}).get(dt)
+                    if isinstance(facts, dict):
+                        # Record actual score coverage independently of the
+                        # existing display-only Neutral fallback.
+                        authoritative_score = None
+                        authoritative_series = scores.get(eng_name, {}).get(param_key)
+                        if isinstance(authoritative_series, pd.Series):
+                            candidate = authoritative_series.get(dt)
+                            if np.isscalar(candidate) and pd.notna(candidate):
+                                try:
+                                    if float(candidate) in (-2, -1, 0, 1, 2):
+                                        authoritative_score = int(candidate)
+                                except (TypeError, ValueError, OverflowError):
+                                    pass
+                        extras["willr_evidence"] = dict(
+                            facts, authoritative_score=authoritative_score
+                        )
+
                 # MFI: transport full-history, date-qualified evidence only.
                 # Do not infer an absence of divergence when no price-pivot
                 # comparison was evaluated on this date.
@@ -6475,7 +6794,7 @@ class DatabaseIntegratedTechnicalCalculator:
                     for k, v in extras.items():
                         # Keep typed internal evidence out of the legacy raw
                         # hover until its approved interpretation is assembled.
-                        if k.startswith(("cmf_", "adx_visual_", "mfi_")):
+                        if k.startswith(("cmf_", "adx_visual_", "mfi_", "willr_")):
                             continue
                         if isinstance(v, (int, float, np.number)):
                             extras_parts.append(

@@ -30,6 +30,8 @@ from src.ui.indicator_hover_explanations import (
     get_adx_di_crossover,
     get_roc_rule_explanation,
     get_roc_hover_interpretation,
+    get_willr_rule_explanation,
+    get_willr_hover_interpretation,
     get_mfi_rule_explanation,
     get_mfi_hover_interpretation,
 )
@@ -143,6 +145,290 @@ def _compact_hover_rule(value: Any) -> str:
     ).replace(
         "<br><b>Rule (%B):</b><br>", "<b>Rule (%B):</b> ", 1
     )
+
+
+# Fixed numeric alignment colors (all five Signal backgrounds). Shared by legend
+# and overlays; marker contrast remains independently background-adjusted.
+_WILLR_MAGENTA = "#A000A0"
+_WILLR_TURQUOISE = "#40E0D0"
+
+
+def build_willr_hover_presentation(*, indicator_key, date, value, score, active_rules, extras):
+    """Format the Package 1 dated evidence, never calculate a new event or score."""
+    if indicator_key not in {"WILLR_5", "WILLR_14", "WILLR_20"}:
+        return {}
+    period = int(indicator_key.split("_")[1])
+
+    def num(x):
+        if isinstance(x, (bool, np.bool_)):
+            return None
+        try:
+            f = float(x)
+            return f if np.isfinite(f) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def wnum(x):
+        f = num(x)
+        return f if f is not None and -100 <= f <= 0 else None
+
+    def day(x):
+        if not isinstance(x, (str, datetime, pd.Timestamp)):
+            return None
+        try:
+            d = pd.Timestamp(x)
+            return d.date() if not pd.isna(d) else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+
+    def md(x):
+        return f"{x.month}/{x.day}"
+
+    def fmt(x):
+        return f"{x:.2f}".replace("-", "−")
+
+    def signed(x, n=2):
+        return f"{x:+.{n}f}".replace("-", "−")
+
+    def change(x, old, *, price=False, volume=False):
+        d = x - old
+        if volume:
+            text = _roc_compact_volume(d, x, signed=True)
+        elif price:
+            text = ("+" if d >= 0 else "−") + f"${abs(d):.2f}"
+        else:
+            text = signed(d) + " pps"
+        if old != 0:
+            pct = 100 * (d / abs(old))
+            if np.isfinite(pct):
+                text += f" ({signed(pct, 1)}%)"
+        return text
+
+    def direction(x, old):
+        return "Unavailable" if x is None or old is None else "Rising" if x > old else "Falling" if x < old else "Unchanged"
+
+    def line(label, text):
+        # Escape literal comparison symbols, not the line breaks we generate.
+        from html import escape
+        return f"<b>{label}:</b> " + _wrap_hover_text(escape(text, quote=False), width=88) + "<br>"
+
+    w, now = wnum(value), day(date)
+    e = extras.get("willr_evidence") if isinstance(extras, dict) else None
+    if (not isinstance(e, dict) or e.get("schema_version") != 1 or e.get("period") != period
+            or now is None or day(e.get("date")) != now or w is None or wnum(e.get("value")) != w):
+        e = {}
+    true_score = e.get("authoritative_score")
+    verified_score = (num(true_score) in (-2, -1, 0, 1, 2) and num(true_score) == num(score))
+    rule = get_willr_rule_explanation(period, true_score, active_rules, e) if verified_score else None
+    prior_day = day(e.get("prior_date"))
+    prev = wnum(e.get("prior_value")) if prior_day and prior_day < now else None
+    price, pprior = num(e.get("price_current")), num(e.get("price_prior"))
+    vol, vprior = num(e.get("volume_current")), num(e.get("volume_prior"))
+    price = price if price is not None and price > 0 else None
+    pprior = pprior if pprior is not None and pprior > 0 else None
+    vol = vol if vol is not None and vol >= 0 else None
+    vprior = vprior if vprior is not None and vprior >= 0 else None
+    opening = ["<b>Value:</b> " + (fmt(w) if w is not None else "Unavailable")]
+    changes = ["<b>Δ vs prior day:</b> " + (change(w, prev) if prev is not None else "N/A")]
+    trends = ["<b>Trend:</b> " + direction(w, prev)]
+    for label, x, old, is_price in (("Price", price, pprior, True), ("Vol", vol, vprior, False)):
+        if x is not None:
+            opening.append(f"<b>{label}:</b> " + (f"${x:.2f}" if is_price else _roc_compact_volume(x, x)))
+            changes.append(f"<b>{label}:</b> " + (change(x, old, price=is_price, volume=not is_price) if old is not None else "N/A"))
+            trends.append(f"<b>{label}:</b> " + direction(x, old))
+    opening, delta, trend = [" | ".join(items) + "<br>" for items in (opening, changes, trends)]
+    signal = score_to_label(true_score) if verified_score else "Unavailable"
+    signal_line = line("Signal", signal)
+    rule_line = line("Rule", rule or "Unavailable — active rule, authoritative score or qualification evidence not verified.")
+    event_lines = []
+    midpoint_context = ""
+    momentum_direction = ""
+    alignment_context = None
+    zone_transitions = []
+    zone_duration = None
+    mid_dir = mf_dir = alignment_flag = ""
+    momentum_status = ""
+    # No directional narrative or annotation flags when authoritative semantics
+    # or required range evidence cannot be verified.
+    if rule and e.get("range_valid") is True:
+        mid = e.get("midpoint")
+        if isinstance(mid, dict) and e.get("midpoint_evaluable") is True and prev is not None:
+            mdirection = mid.get("direction")
+            origin = day(mid.get("origin_date")); ov = wnum(mid.get("origin_value")); age = num(mid.get("origin_age"))
+            bullish = mdirection == "Bullish"
+            if (mdirection in ("Bullish", "Bearish") and day(mid.get("event_date")) == now
+                    and origin is not None and origin <= prior_day and ov is not None and age is not None
+                    and age.is_integer() and 1 <= age <= 20 and mid.get("prior_value") == prev and mid.get("value") == w
+                    and (prev <= -50 < w and ov < -80 if bullish else prev >= -50 > w and ov > -20)):
+                mid_dir = mdirection
+                side = "Oversold" if bullish else "Overbought"
+                text = f"{mdirection} - crossed {'above' if bullish else 'below'} −50 (from {fmt(prev)} to {fmt(w)}). {side} on {md(origin)} ({fmt(ov)})."
+                opposite = day(mid.get("opposite_extreme_date")); earlier = day(mid.get("prior_cross_date"))
+                if mid.get("context") == "Intervening extreme" and opposite and origin < opposite < now:
+                    text += f" Opposite extreme reached on {md(opposite)}; not a fresh transition."
+                    midpoint_context = "Intervening extreme"
+                elif mid.get("context") == "Repeated" and earlier and origin < earlier < now:
+                    text += f" Repeated crossing (prior {md(earlier)})."
+                    midpoint_context = "Repeated"
+                else:
+                    midpoint_context = "Fresh"
+                event_lines.append(line("Midpoint Crossing", text))
+        mf = e.get("momentum_failure")
+        if isinstance(mf, dict):
+            d = mf.get("direction"); status = mf.get("status"); bull = d == "Bullish"
+            vals = [wnum(mf.get(f"{k}_value")) for k in ("origin", "exit", "reaction", "retest", "turn")]
+            dates = [day(mf.get(f"{k}_date")) for k in ("origin", "exit", "reaction", "retest", "turn")]
+            age = num(mf.get("origin_age")); boundary = -80 if bull else -20
+            if (d in ("Bullish", "Bearish") and status in ("Developing", "Confirmed") and all(x is not None for x in vals + dates)
+                    and dates[0] < dates[1] <= dates[2] < dates[3] < dates[4] <= now
+                    and day(mf.get("event_date")) == now and mf.get("event_value") == w
+                    and age is not None and age.is_integer() and 3 <= age <= 20 and mf.get("boundary") == boundary
+                    and prev is not None and (w > prev if bull else w < prev)
+                    and (not mid_dir or mid_dir == d)):
+                o, exit_v, reaction, retest, turn = vals
+                pattern = (o < -80 <= retest < reaction and exit_v >= -80 and turn > retest and w >= -80 if bull else
+                           o > -20 >= retest > reaction and exit_v <= -20 and turn < retest and w <= -20)
+                broken = w > reaction if bull else w < reaction
+                breakout = num(mf.get("breakout_pps"))
+                if pattern and ((status == "Confirmed" and broken and breakout is not None and np.isclose(breakout, w-reaction, rtol=1e-12, atol=1e-12)) or
+                                (status == "Developing" and not broken and dates[4] == now and turn == w)):
+                    zone = "oversold" if bull else "overbought"
+                    reference = "high" if bull else "low"
+                    text = f"{status} {d.lower()} - {zone.capitalize()} on {md(dates[0])} ({fmt(o)}). {md(dates[3])} {'pullback' if bull else 'rebound'} ({fmt(retest)}) held {'above' if retest > boundary and bull else 'below' if retest < boundary and not bull else 'at'} {boundary}. "
+                    if status == "Confirmed":
+                        text += f"Today's reading broke {'above' if bull else 'below'} {md(dates[2])} reaction {reference} ({fmt(reaction)}) by {abs(breakout):.2f} pps."
+                        if abs(breakout) < .005:
+                            text += " Strict break at full precision."
+                        mf_dir = d
+                    else:
+                        text += f"Reaction {reference} ({fmt(reaction)}, {md(dates[2])}) not yet broken."
+                    momentum_status = status
+                    momentum_direction = d
+                    event_lines.append(line("Momentum Failure", text))
+        alignment = e.get("alignment")
+        wd, pdirection = direction(w, prev), direction(price, pprior)
+        relation = ("Opposing" if {wd, pdirection} == {"Rising", "Falling"} else "Aligned" if wd == pdirection and wd != "Unchanged" else "Unchanged" if wd == pdirection else "One unchanged")
+        if (isinstance(alignment, dict) and e.get("prior_range_valid") is True and "Unavailable" not in (wd, pdirection)
+                and alignment == {"relation": relation, "willr_direction": wd, "price_direction": pdirection}):
+            if relation in ("Opposing", "One unchanged"):
+                alignment_label = relation
+                if relation == "Opposing":
+                    alignment_label = (
+                        "Bearish WILLR bias"
+                        if pdirection == "Rising"
+                        else "Bullish WILLR bias"
+                    )
+                event_lines.append(line("Price/WILLR Alignment", f"{alignment_label} - Price {pdirection.lower()} / WILLR {wd.lower()}."))
+                if relation == "Opposing":
+                    alignment_flag = "Magenta" if pdirection == "Rising" else "Turquoise"
+                boundaries = []
+                for name in ("high", "low"):
+                    a, b = num(e.get("range_"+name)), num(e.get("prior_range_"+name))
+                    if a is not None and b is not None:
+                        a_date = day(e.get("range_" + name + "_date"))
+                        b_date = day(e.get("prior_range_" + name + "_date"))
+                        # Old cached payloads may not yet contain these dates.
+                        # Fall back to the verified price, never the cell date.
+                        a_label = f"{md(a_date)}: ${a:.2f}" if a_date and a_date <= now else f"${a:.2f}"
+                        b_label = f"{md(b_date)}: ${b:.2f}" if b_date and prior_day and b_date <= prior_day else f"${b:.2f}"
+                        if a != b:
+                            detail = f"{direction(a,b).lower()} ({b_label} → {a_label})"
+                        elif a_date and b_date and a_date != b_date and a_date <= now and prior_day and b_date <= prior_day:
+                            detail = f"unchanged ({b_label} → {a_label})"
+                        else:
+                            detail = f"unchanged ({a_label})"
+                        boundaries.append(f"rolling {name} " + detail)
+                alignment_context = (relation, wd, pdirection, boundaries, None)
+            elif relation == "Aligned":
+                price_pct = 100 * ((price - pprior) / pprior)
+                alignment_context = (relation, wd, pdirection, [], price_pct)
+        zone = e.get("extreme_zone")
+        if isinstance(zone, dict):
+            zone_now = "Oversold" if w < -80 else "Overbought" if w > -20 else None
+            zlines = []
+            if zone.get("zone") == zone_now:
+                duration = num(zone.get("duration"))
+                for transition in zone.get("transitions", []) if isinstance(zone.get("transitions"), list) else []:
+                    if not isinstance(transition, dict):
+                        continue
+                    kind, side = transition.get("kind"), transition.get("zone")
+                    if side not in ("Oversold", "Overbought") or prev is None:
+                        continue
+                    old_side = "Oversold" if prev < -80 else "Overbought" if prev > -20 else None
+                    if kind == "Exit" and old_side == side and side != zone_now:
+                        count = num(transition.get("duration"))
+                        if count is not None and count >= 1 and count.is_integer():
+                            zlines.append(f"Exited {side.lower()} zone after {'at least ' if transition.get('at_least') is True else ''}{int(count)} sessions.")
+                            zone_transitions.append((side, "exit"))
+                    elif kind in ("Entry", "Reentry") and zone_now == side and old_side != side:
+                        outside = num(transition.get("sessions_outside"))
+                        if kind == "Reentry" and outside is not None and outside.is_integer() and 1 <= outside < 20:
+                            zlines.append(f"Re-entered {side.lower()} zone after {int(outside)} sessions outside it.")
+                            zone_transitions.append((side, "re-entry"))
+                        elif kind == "Entry":
+                            zlines.append(f"Entered {side.lower()} zone today.")
+                            zone_transitions.append((side, "entry"))
+                if zone_now and duration is not None and duration.is_integer() and duration >= 1:
+                    if duration > 1 or not zlines or zone.get("at_least") is True:
+                        zlines.append(f"{zone_now} for {'at least ' if zone.get('at_least') is True else ''}{int(duration)} consecutive sessions." + (" Earlier duration unknown." if zone.get("at_least") is True else ""))
+                    zone_duration = (zone_now, int(duration), zone.get("at_least") is True)
+            if zlines:
+                event_lines.append(line("Extreme-zone Context", " ".join(zlines)))
+    context, bottom = get_willr_hover_interpretation(
+        rule_verified=bool(rule), score_verified=verified_score, signal=signal,
+        score=true_score, range_valid=e.get("range_valid") is True,
+        midpoint_direction=mid_dir, midpoint_context=midpoint_context,
+        momentum_direction=momentum_direction, momentum_status=momentum_status,
+        alignment_context=alignment_context, zone_transitions=zone_transitions,
+        zone_duration=zone_duration,
+        midpoint_evaluable=bool(e.get("midpoint_evaluable")),
+        midpoint_reported=isinstance(e.get("midpoint"), dict),
+        momentum_reported=isinstance(e.get("momentum_failure"), dict),
+        momentum_history_complete=bool(e.get("momentum_history_complete")),
+        willr_direction=direction(w, prev), price_direction=direction(price, pprior),
+        rounded_zero_change=(bool(rule) and prev is not None and w != prev and round(w-prev, 2) == 0),
+    )
+    post = "".join(event_lines) + "<br>" + line("Context Interpretation", context) + line("Bottom-line", bottom)
+    notes = {
+        5: "≤ −97: Strong Buy; −97 < WILLR ≤ −95: Buy; ≥ −5: Sell; ≥ −5 w/ rollover: Strong Sell.",
+        14: "Strong Buy: current below −90 & 3 of last 4 below −90; Buy: below −97 or 2 consecutive below −90 before Strong Buy persistence qualifies; ≥ −7: Sell; ≥ −5 w/ rollover: Strong Sell.",
+        20: "Strong Buy: below −99.9 or current below −90 & 3 of last 4 below −90; Buy: below −85 & 2 consecutive below −85, excluding Strong Buy; ≥ −10: Sell; ≥ −5 w/ rollover: Strong Sell.",
+    }
+    notes_block = "<br>" + line("Notes", f"WILLR({period}): " + notes[period]) if rule else ""
+    definition = line("Definition", "A momentum oscillator that shows where the close sits w/n the recent high-low range (0 to −100, overbought → oversold).")
+    # Trusted static markup: keep color names as a fallback if the browser
+    # strips inline styling. Do not pass HTML through the text wrapper.
+    legend = (
+        f'<b>How to Read:</b> <span style="color:{_WILLR_MAGENTA}">Magenta</span> value: price ↑/WILLR ↓; '
+        f'<span style="color:{_WILLR_TURQUOISE}">Turquoise</span> value: price ↓/WILLR ↑.<br>'
+        '▲/▼: bullish/bearish Midpoint Crossing.<br>'
+        '<span style="color:#0000FF">◆</span>/<span style="color:#A00000">◆</span> '
+        'Blue/Red: confirmed bullish/bearish Momentum Failure.<br>'
+    )
+    chart = opening + delta + trend + signal_line + rule_line + post
+    return {"willr_value_line": opening, "delta_line": delta, "trend_line": trend,
+            "signal_line": signal_line, "rule_block": rule_line, "willr_post_rule_block": post,
+            "notes_block": notes_block, "definition_block": definition, "how_to_read_block": legend,
+            "willr_chart_hover_block": chart, "willr_heatmap_hover_block": chart+notes_block+definition+legend,
+            "willr_visual_midpoint": mid_dir, "willr_visual_momentum_failure": mf_dir,
+            "willr_visual_alignment": alignment_flag}
+
+
+def prepare_willr_heatmap_hover(cell, *, opening_key):
+    """Use the shared assembled block in mixed-row templates, without duplicates."""
+    if cell.get("indicator_key") not in {"WILLR_5", "WILLR_14", "WILLR_20"}:
+        cell["willr_heatmap_hover_block"] = ""
+        return
+    if not cell.get("willr_heatmap_hover_block"):
+        cell.update(build_willr_hover_presentation(
+            indicator_key=cell.get("indicator_key"), date=cell.get("date"),
+            value=cell.get("raw_value"), score=cell.get("score"), active_rules={}, extras={},
+        ))
+    for field in tuple(cell):
+        if field.endswith("_block") and field not in {"willr_heatmap_hover_block", "willr_chart_hover_block"}:
+            cell[field] = ""
+    for field in (opening_key, "delta_line", "trend_line", "alignment_line", "signal_line"):
+        cell[field] = ""
 
 
 def build_mfi_hover_presentation(
@@ -7022,6 +7308,13 @@ def build_plotly_heatmap_inputs(
                     "mfi_interpretation_block": mfi_hover.get("mfi_interpretation_block", ""),
                     "mfi_visual_divergence": mfi_hover.get("mfi_visual_divergence", ""),
                     "mfi_visual_failure_swing": mfi_hover.get("mfi_visual_failure_swing", ""),
+                    **(
+                        {"willr_evidence": dict(extra_map["willr_evidence"])}
+                        if key in {"WILLR_5", "WILLR_14", "WILLR_20"}
+                        and isinstance(extra_map, dict)
+                        and isinstance(extra_map.get("willr_evidence"), dict)
+                        else {}
+                    ),
                     "signal_line": signal_line,
                     "rule_block": rule_block,
                     "notes_block": notes_block,
@@ -7153,6 +7446,11 @@ def build_plotly_heatmap_inputs(
                     "meta": rolling_payload.get("meta", {}),
                 }
             )
+            if key in {"WILLR_5", "WILLR_14", "WILLR_20"}:
+                cd_row[-1].update(build_willr_hover_presentation(
+                    indicator_key=key, date=d_raw, value=v, score=s,
+                    active_rules=all_state_rules, extras=extra_map,
+                ))
 
         z.append(z_row)
         text.append(text_row)
@@ -8513,6 +8811,86 @@ def apply_vwma_volume_extreme_text_overlay(
 # ----------------------------
 # Plotly figure (pure)
 # ----------------------------
+def apply_willr_value_event_overlays(
+    fig: go.Figure, *, customdata: List[List[dict]], x: List[Any], y: List[Any],
+) -> None:
+    """Render verified WILLR flags after other overlays; preserve z and hover.
+
+    Magenta/turquoise applies to the number only. Midpoint triangle sits
+    on its left; confirmed Momentum Failure diamond sits on its right.
+    No recalculation of events, Signal, or evidence takes place here.
+    """
+    if not fig.data or fig.data[0].type != "heatmap" or fig.data[0].text is None:
+        return
+    hm = fig.data[0]
+    shown = [list(row) for row in hm.text]
+    colored = {}
+    # Numeric alignment colors are fixed; only marker contrast adapts.
+    palettes = {
+        -2: ("#FFFFFF", "#BBDDFF", "#FFC0C0"),
+        -1: ("#000000", "#000060", "#500000"),
+         0: ("#000000", "#0000FF", "#A00000"),
+         1: ("#000000", "#0000FF", "#A00000"),
+         2: ("#FFFFFF", "#BBDDFF", "#FFC0C0"),
+    }
+    supported = {"WILLR_5", "WILLR_14", "WILLR_20"}
+    for i, row in enumerate(customdata):
+        if i >= len(shown) or i >= len(y):
+            continue
+        for j, cell in enumerate(row):
+            if j >= len(shown[i]) or j >= len(x) or not isinstance(cell, dict):
+                continue
+            if cell.get("indicator_key") not in supported:
+                continue
+            style = cell.get("willr_visual_alignment")
+            midpoint = cell.get("willr_visual_midpoint")
+            failure = cell.get("willr_visual_momentum_failure")
+            if style not in ("Magenta", "Turquoise") and midpoint not in ("Bullish", "Bearish") and failure not in ("Bullish", "Bearish"):
+                continue
+            # Flags originate only from the guarded WILLR presentation. Do not
+            # annotate missing/malformed values or contradictory event flags.
+            try:
+                value_text = str(shown[i][j])
+                displayed = float(value_text.replace("−", "-"))
+                score = float(hm.z[i][j])
+            except (TypeError, ValueError, IndexError, OverflowError):
+                continue
+            if not -100 <= displayed <= 0 or score not in palettes:
+                continue
+            if midpoint in ("Bullish", "Bearish") and failure in ("Bullish", "Bearish") and midpoint != failure:
+                midpoint = failure = ""
+            arrow_color, blue, red = palettes[score]
+            if style in ("Magenta", "Turquoise"):
+                color = _WILLR_MAGENTA if style == "Magenta" else _WILLR_TURQUOISE
+                xs, ys, labels = colored.setdefault(color, ([], [], []))
+                xs.append(x[j]); ys.append(y[i]); labels.append(value_text)
+                shown[i][j] = ""
+            # Estimate the half-width of the actual number at 12px, then
+            # anchor symbols at its edges with a small 2px clearance. This
+            # avoids UO's fixed offset overlapping a longer negative value.
+            half_width = sum(3.5 if c == "." else 7.0 for c in value_text) / 2
+            offset = int(np.ceil(half_width + 2))
+            for event, symbol, color, shift, anchor in (
+                (midpoint, "▲" if midpoint == "Bullish" else "▼", arrow_color, -offset, "right"),
+                (failure, "◆", blue if failure == "Bullish" else red, offset, "left"),
+            ):
+                if event not in ("Bullish", "Bearish"):
+                    continue
+                fig.add_annotation(
+                    x=x[j], y=y[i], xref="x", yref="y", text=symbol,
+                    showarrow=False, xshift=shift, yshift=0,
+                    xanchor=anchor, yanchor="middle", borderpad=0,
+                    font=dict(size=12, color=color), captureevents=False,
+                )
+    if colored:
+        hm.text = shown
+        for color, (xs, ys, labels) in colored.items():
+            fig.add_trace(go.Scatter(
+                x=xs, y=ys, mode="text", text=labels, textposition="middle center",
+                textfont=dict(size=12, color=color), hoverinfo="skip", showlegend=False,
+            ))
+
+
 def make_rolling_heatmap_figure(
     hm: PlotlyHeatmapInputs,
     *,
@@ -8647,10 +9025,18 @@ def make_rolling_heatmap_figure(
                             " | Price:", " | <b>Price:</b>"
                         ).replace(" | Vol:", " | <b>Vol:</b>")
 
+    # WILLR owns its complete assembled hover. Other rows supply an empty
+    # block so the common Plotly template has no unresolved placeholder.
+    for row in hover_customdata:
+        for cell in row:
+            if isinstance(cell, dict):
+                prepare_willr_heatmap_hover(cell, opening_key="rolling_value_line")
+
     hovertemplate = (
         "<b>%{customdata.display_name}</b><br>"
         "Date: %{customdata.date}<br>"
         "<br>"
+        "%{customdata.willr_heatmap_hover_block}"
         "%{customdata.rolling_value_line}"
         "%{customdata.crossover_summary_block}"
         "%{customdata.crossover_context_block}"
@@ -8805,6 +9191,9 @@ def make_rolling_heatmap_figure(
     )
 
     apply_adx_visual_value_overlays(
+        fig, customdata=hm.customdata, x=hm.x, y=hm.y,
+    )
+    apply_willr_value_event_overlays(
         fig, customdata=hm.customdata, x=hm.x, y=hm.y,
     )
 

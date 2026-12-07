@@ -26,6 +26,199 @@ def _fingerprint(expression: str) -> Optional[str]:
         return None
 
 
+# WILLR: approved display semantics only. The classifier remains score owner.
+def get_willr_rule_explanation(period, score, active_rules, evidence):
+    """Verify the active rulebook and dated observed-row qualification facts."""
+    if period not in (5, 14, 20) or not isinstance(evidence, Mapping):
+        return None
+    if isinstance(score, bool) or score not in (-2, -1, 0, 1, 2):
+        return None
+    if evidence.get("authoritative_score") != score:
+        return None
+    w = evidence.get("value")
+    if not isinstance(w, Real) or isinstance(w, bool) or not math.isfinite(w) or not -100 <= w <= 0:
+        return None
+    c = f"WILLR_{period}"
+    low, high = {5: (-95, -5), 14: (-90, -7), 20: (-85, -10)}[period]
+    a = f"count_below({c}, {low}, 2)"
+    b = f"count_below({c}, -90, 4)"
+    expected = {"sell": f"{c} >= {high}", "strong_sell": f"{c} >= -5 and falling_2bar({c}, 1)"}
+    if period == 5:
+        expected.update(strong_buy=f"{c} <= -97", buy=f"{c} > -97 and {c} <= -95", neutral=f"{c} > -95 and {c} < -5")
+    elif period == 14:
+        expected.update(strong_buy=f"{c} < -90 and {b} >= 3", buy=f"({c} < -97 or {a} >= 2) and {b} < 3", neutral=f"({c} >= -90 and {c} < -7) or ({c} >= -97 and {c} < -90 and {a} < 2 and {b} < 3)")
+    else:
+        expected.update(strong_buy=f"{c} < -99.9 or ({c} < -90 and {b} >= 3)", buy=f"{c} < -85 and {a} >= 2 and {c} >= -99.9 and ({c} >= -90 or {b} < 3)", neutral=f"({c} >= -85 and {c} < -10) or ({c} < -85 and {c} >= -99.9 and {a} < 2 and ({c} >= -90 or {b} < 3))")
+    if not isinstance(active_rules, Mapping) or any(_fingerprint(active_rules.get(k, "")) != _fingerprint(v) for k, v in expected.items()):
+        return None
+    history = evidence.get("rule_history")
+    if not isinstance(history, list) or not 1 <= len(history) <= 4 or history[-1] != w:
+        return None
+    def valid(v):
+        return isinstance(v, Real) and not isinstance(v, bool) and math.isfinite(v)
+    if any(v is not None and not valid(v) for v in history):
+        return None
+    old = evidence.get("rule_prior_value")
+    if old != (history[-2] if len(history) >= 2 else None):
+        return None
+    # Incomplete DSL windows return zero; never describe that sentinel as an observed count.
+    counts = {}
+    count_text = {}
+    if period != 5:
+        for n, threshold in ((2, low), (4, -90)):
+            window = history[-n:]
+            complete = len(window) == n and all(valid(x) for x in window)
+            count = sum(x < threshold for x in window if valid(x))
+            if (evidence.get(f"count{n}_complete") is not complete
+                    or evidence.get(f"count{n}") != (count if complete else None)
+                    or evidence.get(f"count{n}_threshold") != threshold
+                    or evidence.get(f"count{n}_known_below") != count
+                    or evidence.get(f"count{n}_valid_observations") != sum(valid(x) for x in window)):
+                return None
+            counts[n] = count if complete else 0
+            count_text[n] = (f"{count} of last {n} below {threshold}" if complete else
+                             f"{n}-observation history incomplete ({count} known below {threshold})")
+    two, four = counts.get(2, 0), counts.get(4, 0)
+    rollover = valid(old) and w < old
+    sell = w >= high
+    strong_sell = w >= -5 and rollover
+    if period == 5:
+        sb, buy, neutral = w <= -97, -97 < w <= -95, -95 < w < -5
+    elif period == 14:
+        sb = w < -90 and four >= 3
+        buy = (w < -97 or two >= 2) and four < 3
+        neutral = -90 <= w < -7 or (-97 <= w < -90 and two < 2 and four < 3)
+    else:
+        sb = w < -99.9 or (w < -90 and four >= 3)
+        buy = -99.9 <= w < -85 and two >= 2 and (w >= -90 or four < 3)
+        neutral = -85 <= w < -10 or (-99.9 <= w < -85 and two < 2 and (w >= -90 or four < 3))
+    matches = [s for s, qualified in ((2, sb), (1, buy), (0, neutral), (-1, sell), (-2, strong_sell)) if qualified]
+    if not matches or matches[-1] != score:
+        return None
+    if score == -2:
+        return f"Reading ≥ −5 & lower than prior observation ({old:.2f} → {w:.2f}); extreme-high rollover qualifies Strong Sell."
+    if score == -1:
+        if w < -5:
+            why = "not at ≥ −5 Strong Sell threshold"
+        elif not valid(old):
+            why = "prior observation unavailable; rollover not established"
+        else:
+            why = "no rollover from prior observation"
+        return f"Reading ≥ {high} near range high; {why}."
+    if score == 2:
+        if period == 5:
+            return "Reading ≤ −97; exceptionally close to range low."
+        if period == 20 and w < -99.9:
+            extra = f"; also {count_text[4]}" if w < -90 and four >= 3 else ""
+            return "Reading below −99.9; immediate extreme-floor Strong Buy" + extra + "."
+        return f"Current reading below −90 & {count_text[4]}; Strong Buy persistence qualifies."
+    if score == 1:
+        if period == 5:
+            return "−97 < reading ≤ −95; extreme-low positioning without reaching Strong Buy threshold."
+        if period == 14:
+            routes = ("reading below −97" if w < -97 else "")
+            if two >= 2:
+                routes += (" & " if routes else "") + count_text[2]
+            return routes.capitalize() + f"; {count_text[4]}. Strong Buy persistence not established."
+        return f"Reading below −85 & {count_text[2]}; ≥ −99.9; " + (f"{count_text[4]}. " if w < -90 else "not below −90. ") + "Neither Strong Buy route qualifies."
+    middle = w > low if period == 5 else w >= low
+    if middle:
+        prefix = ("Conventionally oversold, but " if w < -80 else "Conventionally overbought, but " if w > -20 else "")
+        return prefix + f"{'reading' if prefix else 'Reading'} falls between project extreme zones ({low} {'<' if period == 5 else '≤'} WILLR < {high}); neither Buy nor Sell qualifies."
+    if period == 14:
+        return f"Reading below −90 but ≥ −97; {count_text[2]} & {count_text[4]}. Buy/Strong Buy persistence not established."
+    return f"Reading below −85 but ≥ −99.9; {count_text[2]}" + (f" & {count_text[4]}" if w < -90 else "; not below −90") + ". Neither Buy nor Strong Buy qualifies."
+
+
+def get_willr_hover_interpretation(
+    *, rule_verified: bool, score_verified: bool, signal: str, score: object,
+    range_valid: bool, midpoint_direction: str, midpoint_context: str,
+    momentum_direction: str, momentum_status: str,
+    alignment_context: Optional[tuple], zone_transitions: list[tuple[str, str]],
+    zone_duration: Optional[tuple[str, int, bool]], midpoint_evaluable: bool,
+    midpoint_reported: bool, momentum_reported: bool, momentum_history_complete: bool,
+    willr_direction: str, price_direction: str, rounded_zero_change: bool,
+) -> tuple[str, str]:
+    """Compose the accepted WILLR narrative from adapter-validated facts.
+
+    The caller owns validation, date/number formatting and visual flags. This
+    helper neither classifies nor detects events; preserve narrative ordering.
+    """
+    contexts, summary = [], []
+    if rule_verified and range_valid:
+        if midpoint_direction:
+            bullish = midpoint_direction == "Bullish"
+            side = "Oversold" if bullish else "Overbought"
+            if midpoint_context == "Intervening extreme":
+                contexts.append("Midpoint crossing qualifies on historical extreme evidence, but opposite extreme was reached subsequently.")
+            elif midpoint_context == "Repeated":
+                contexts.append("Repeated midpoint crossing following same recent extreme.")
+            else:
+                contexts.append(f"WILLR crossed {'above' if bullish else 'below'} midpoint following earlier {side.lower()} reading.")
+            summary.append(f"{midpoint_direction.lower()} Midpoint Crossing")
+        if momentum_status:
+            bull = momentum_direction == "Bullish"
+            zone = "oversold" if bull else "overbought"
+            reference = "high" if bull else "low"
+            if momentum_status == "Confirmed":
+                contexts.append(f"Failed {zone} retest followed by break {'above' if bull else 'below'} prior reaction {reference}.")
+            else:
+                contexts.append(f"Failed {zone} retest; structural confirmation remains outstanding.")
+            summary.append(f"{momentum_status.lower()} {momentum_direction.lower()} Momentum Failure")
+        if alignment_context is not None:
+            relation, wd, pdirection, boundaries, price_pct = alignment_context
+            if relation in ("Opposing", "One unchanged"):
+                contexts.append(f"WILLR {wd.lower()} despite price {pdirection.lower()}" + ("; " + " & ".join(boundaries) if boundaries else "") + ".")
+                if relation == "Opposing":
+                    contexts.append("Changing rolling boundaries shifted relative range position, not actual price direction.")
+                summary.append(f"WILLR {wd.lower()} despite price {pdirection.lower()}")
+            elif relation == "Aligned":
+                signed_pct = f"{price_pct:+.1f}".replace("-", "−")
+                contexts.append(f"WILLR & price both {wd.lower()} (price {signed_pct}%).")
+        for side, kind in zone_transitions:
+            summary.append(f"{side.lower()} zone {kind}")
+        if zone_duration is not None:
+            zone_now, duration, at_least = zone_duration
+            contexts.append(f"WILLR in conventional {zone_now.lower()} territory; extreme positioning alone does not establish reversal.")
+            if not any(zone_now.lower() in x for x in summary):
+                summary.append(f"{zone_now.lower()} for {'at least ' if at_least else ''}{duration} sessions")
+        # Silence is not evidence of absence when the relevant history is unavailable.
+        if not midpoint_evaluable:
+            contexts.append("20-session midpoint history incomplete.")
+        elif midpoint_reported and not midpoint_direction:
+            contexts.append("Midpoint event evidence could not be verified.")
+        if momentum_reported and not momentum_status:
+            contexts.append("Momentum Failure event evidence could not be verified.")
+        if momentum_status != "Confirmed" and not momentum_reported and not momentum_history_complete:
+            contexts.append("Momentum Failure history incomplete; absence not established.")
+    elif rule_verified:
+        contexts.append("Range-dependent interpretation unavailable; required HLC/history could not be verified.")
+    else:
+        contexts.append("Verified classification/evidence unavailable; secondary interpretation withheld.")
+    if rule_verified and not contexts:
+        contexts.append("No qualified midpoint or Momentum Failure event today; no exceptional zone development.")
+    if rule_verified and rounded_zero_change:
+        contexts.append("WILLR direction based on full precision; rounded change appears zero.")
+    if summary:
+        bottom = signal + ", with " + " & ".join(summary) + "."
+        if midpoint_direction or momentum_status:
+            if alignment_context is not None and alignment_context[0] == "Opposing":
+                bottom += " Oscillator development lacks price confirmation."
+            elif willr_direction == price_direction and willr_direction in ("Rising", "Falling"):
+                bottom += (" Price movement supports the observed recovery; not proof of reversal." if willr_direction == "Rising" else
+                           " Price movement supports the observed deterioration; not proof of reversal.")
+            if score in (1, 2, -1, -2):
+                bottom += " Primary Signal reflects stretch, not confirmation of reversal."
+        elif score in (1, 2, -1, -2):
+            bottom += " Extreme positioning is not confirmation of reversal."
+    elif rule_verified:
+        bottom = ("Neutral by project rules; no qualified transition established." if score == 0 else
+                  signal + " identifies extreme positioning; price reversal not established.")
+    else:
+        bottom = "Interpretation unavailable; no confirmed Signal inferred." if not score_verified else signal + "; rule evidence not verified."
+    return " ".join(contexts), bottom
+
+
 def get_mfi_rule_explanation(
     period: int,
     state: str,

@@ -73,12 +73,15 @@ from ui.rolling_heatmap_adapter import (
     apply_macd_signal_crossover_overlay,
     apply_adx_di_crossover_overlay,
     apply_adx_visual_value_overlays,
+    apply_willr_value_event_overlays,
     apply_stoch_divergence_text_overlay,
     apply_stoch_kd_crossover_overlay,
     apply_hma_turn_text_overlay,
     apply_vwma_volume_extreme_text_overlay,
     apply_bollinger_pct_b_visual_overlay,
     build_plotly_heatmap_inputs,
+    build_willr_hover_presentation,
+    prepare_willr_heatmap_hover,
     build_cmf_easing_heatmap_text,
     build_vwma_hover_opening,
     format_macd_hover_presentation,
@@ -5012,6 +5015,13 @@ def _build_scd_hover_customdata(
     if row_key.startswith("ADX_"):
         # ADX value and first-line labels should match Rolling and SCD views.
         custom["scd_single_value_line"] = custom["scd_value_line"]
+    if row_key in {"WILLR_5", "WILLR_14", "WILLR_20"}:
+        if not custom.get("willr_heatmap_hover_block"):
+            custom.update(build_willr_hover_presentation(
+                indicator_key=row_key, date=custom.get("date"),
+                value=custom.get("raw_value"), score=custom.get("score"),
+                active_rules={}, extras={},
+            ))
     custom["ticker"] = ticker
     custom["row_key"] = row_key
     custom["status"] = cell.get("status")
@@ -5054,6 +5064,7 @@ def _build_scd_hover_customdata(
         or row_key.startswith("STOCH_")
         or row_key.startswith("ROC_")
         or row_key.startswith("MFI_")
+        or row_key.startswith("WILLR_")
     ):
         custom["scd_payload_hover_block"] = ""
     else:
@@ -5199,11 +5210,17 @@ def _build_scd_heatmap_figure(matrix: Dict[str, Any]) -> go.Figure:
         [1.0, "#006400"],   # strong buy
     ]
 
+    for row in customdata:
+        for entry in row:
+            if isinstance(entry, dict):
+                prepare_willr_heatmap_hover(entry, opening_key="scd_value_line")
+
     hovertemplate = (
         "<b>%{customdata.display_name}</b><br>"
         "Ticker: %{customdata.ticker}<br>"
         "Date: %{customdata.date}<br>"
         "<br>"
+        "%{customdata.willr_heatmap_hover_block}"
         "%{customdata.scd_value_line}"
         "%{customdata.crossover_summary_block}"
         "%{customdata.crossover_context_block}"
@@ -5356,6 +5373,9 @@ def _build_scd_heatmap_figure(matrix: Dict[str, Any]) -> go.Figure:
         fig, customdata=customdata, x=tickers, y=y_labels,
     )
     apply_adx_visual_value_overlays(
+        fig, customdata=customdata, x=tickers, y=y_labels,
+    )
+    apply_willr_value_event_overlays(
         fig, customdata=customdata, x=tickers, y=y_labels,
     )
 
@@ -5947,6 +5967,15 @@ def _build_scd_single_indicator_heatmap_figure(matrix: Dict[str, Any]) -> go.Fig
             "<extra></extra>"
         )
 
+    elif row_key.startswith("WILLR_"):
+        hovertemplate = (
+            "<b>%{customdata.display_name}</b><br>"
+            "Ticker: %{customdata.ticker}<br>"
+            "Date: %{customdata.date}<br><br>"
+            "%{customdata.willr_heatmap_hover_block}"
+            "<extra></extra>"
+        )
+
     elif row_key.startswith("MFI_"):
         hovertemplate = (
             "<b>%{customdata.display_name}</b><br>"
@@ -6170,6 +6199,9 @@ def _build_scd_single_indicator_heatmap_figure(matrix: Dict[str, Any]) -> go.Fig
         fig, customdata=customdata, x=tickers, y=date_labels,
     )
     apply_adx_visual_value_overlays(
+        fig, customdata=customdata, x=tickers, y=date_labels,
+    )
+    apply_willr_value_event_overlays(
         fig, customdata=customdata, x=tickers, y=date_labels,
     )
 
@@ -6688,6 +6720,18 @@ def _get_scd_single_chart_hover_fields(
             f"<b>Value:</b> {visible}<br><b>Signal:</b> {signal}<br>"
         )
 
+    willr_chart_hover_block = ""
+    if row_key.startswith("WILLR_"):
+        willr_chart_hover_block = (
+            str(indicator_cd.get("willr_chart_hover_block") or "")
+            if isinstance(indicator_cd, dict) else ""
+        )
+        if not willr_chart_hover_block:
+            willr_chart_hover_block = build_willr_hover_presentation(
+                indicator_key=row_key, date=date_key, value=indicator_value,
+                score=cell.get("score"), active_rules={}, extras={},
+            ).get("willr_chart_hover_block", "")
+
     return [
         str(date_key),
         _format_scd_heatmap_text(row_key, cell),
@@ -6702,7 +6746,7 @@ def _get_scd_single_chart_hover_fields(
         alignment_line,
         roc_chart_hover_block,
         mfi_chart_hover_block,
-    ]
+    ] + ([willr_chart_hover_block] if row_key.startswith("WILLR_") else [])
 
 def _add_scd_single_chart_reference_lines(
     *,
@@ -6810,6 +6854,16 @@ def _build_scd_single_indicator_chart_figure(
                         )
                         + "<extra></extra>"
                     ) if row_key.startswith("MFI_") else (
+                    (
+                        "<b>%{fullData.name}</b><br>"
+                        "Date: %{customdata[0]}<br><br>"
+                        "%{customdata[10]}"
+                        + (
+                            f"<b>Chart value ({resolved_mode}):</b> %{{customdata[3]:.2f}}<br>"
+                            if resolved_mode != "Indicator value" else ""
+                        )
+                        + "<extra></extra>"
+                    ) if row_key.startswith("WILLR_") else (
                     "<b>%{fullData.name}</b><br>"
                     "Date: %{customdata[0]}<br>"
                     f"{row_label}: %{{customdata[1]}}<br>"
@@ -6820,6 +6874,7 @@ def _build_scd_single_indicator_chart_figure(
                     "Price: %{customdata[4]}<br>"
                     "Price Δ vs prior day: %{customdata[5]}"
                     "<extra></extra>"
+                    )
                     )
                     )
                 ),
