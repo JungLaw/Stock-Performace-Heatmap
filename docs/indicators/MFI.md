@@ -960,7 +960,7 @@ MFI answers a specific question about **classified volume-weighted pressure**. C
 | **RSI** | Price-only momentum/overbought-oversold comparison | Is MFI weakness mainly a volume-weighted phenomenon or visible in price momentum too? |
 | **Bollinger Bands** | Price position/stretch relative to recent volatility bands | Is the security also unusually extended in price, not just money flow? |
 | **CMF** | Different volume-based accumulation/distribution method | Does closing location within price ranges corroborate or complicate MFI's typical-price sign model? |
-| **ADX** | Directional trend strength with DI leadership | Is the oversold/overbought condition occurring during a strong directional trend? |
+| **[ADX](indicator:ADX)** | Directional trend strength with DI leadership | Is the oversold/overbought condition occurring during a strong directional trend? |
 | **Support/resistance and price structure** | Actual market-price levels and swing behavior | Does price react at a relevant level after an MFI event? |
 
 A compact hover **Notes** line suggests **SMA(200), OBV, RSI and Bollinger Bands**. The extended table above explains what each contributes; it does not create new Signal requirements.

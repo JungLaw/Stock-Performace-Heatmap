@@ -2169,14 +2169,14 @@ Williams %R is most informative alongside tools that answer **different** questi
 | Complementary tool | What it adds | Example of what to investigate |
 |---|---|---|
 | EMA or SMA | Broader price trend / relationship to moving average | Is the severe low a pullback within an uptrend or a prolonged downtrend? |
-| ADX | Strength of directional trend | Can strong trend pressure explain why WILLR remains at an extreme? |
+| [ADX](indicator:ADX) | Strength of directional trend | Can strong trend pressure explain why WILLR remains at an extreme? |
 | MACD or ROC | Other measures of actual price momentum | Does wider price momentum agree with apparent range-position improvement? |
 | RSI or STOCH | Bounded momentum or range-position comparison | Is the same stretch visible through a different calculation? STOCH's range position overlaps substantially with WILLR. |
-| MFI, CMF, OBV or Volume | Participation / modeled money-flow context | Is the latest movement supported or contradicted by other participation evidence? |
+| [MFI](indicator:MFI), CMF, OBV or Volume | Participation / modeled money-flow context | Is the latest movement supported or contradicted by other participation evidence? |
 | Bollinger Bands | Price stretch relative to volatility | Is the price unusually far from its central volatility reference? |
 | Support and resistance / price structure | Actual price levels and swing behavior | Does the oscillator's break correspond to any observed price-level change? |
 
-Cross-document navigation is not yet enabled; use the existing indicator guides in the app for their definitions. No inactive relative Markdown links are included in this section.
+Hover over the marked ADX and MFI references for contextual explanations. These previews do not open another indicator guide. For other indicators, use the existing indicator guides in the app.
 
 ### Comparing WILLR with Other Oscillators
 (:small[[Parent](#willr-value-added-use-complementary-indicators-and-safeguards)])

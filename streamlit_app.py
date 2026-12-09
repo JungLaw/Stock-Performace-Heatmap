@@ -10456,6 +10456,19 @@ def show_technical_analysis_dashboard():
                 # Educational expander (row-stable only)
                 # ----------------------------------------
                 with st.expander("📘 Indicator Definitions", expanded=False):
+                    from ui.indicator_documentation import (
+                        PREVIEW_CSS,
+                        get_prepared_indicator_previews,
+                        load_preview_catalog,
+                        render_prepared_previews,
+                    )
+
+                    # Per-execution guide snapshot; shared preparation cache is
+                    # content-keyed and independent of ticker/indicator data.
+                    doc_plans = {}
+                    preview_catalog = None
+                    preview_styles_added = False
+
                     for key in ordered_selected_keys:
                         info = INDICATOR_DEFS.get(key, {})
                         display_name = info.get("display_name", key)
@@ -10476,9 +10489,34 @@ def show_technical_analysis_dashboard():
 
                         # Optional family-level long-form overview
                         doc_slug = get_indicator_doc_slug(key)
-                        markdown_text = load_indicator_markdown(doc_slug)
+                        if doc_slug not in doc_plans:
+                            markdown_text = load_indicator_markdown(doc_slug)
+                            doc_plans[doc_slug] = (
+                                get_prepared_indicator_previews(markdown_text)
+                                if markdown_text else None
+                            )
+                        plan = doc_plans[doc_slug]
 
-                        if markdown_text:
+                        if plan is not None:
+                            markdown_text = plan.markdown
+                            if plan.references:
+                                if preview_catalog is None:
+                                    preview_catalog = load_preview_catalog()
+                                    if preview_catalog.error is not None:
+                                        st.warning(
+                                            "Indicator rich previews are unavailable; "
+                                            "references are shown as plain text."
+                                        )
+                                markdown_text = render_prepared_previews(
+                                    plan,
+                                    origin_slug=doc_slug,
+                                    catalog=preview_catalog,
+                                    instance_key=f"technical-analysis:rolling:{key}",
+                                )
+                                if not preview_styles_added and preview_catalog.error is None:
+                                    st.html(PREVIEW_CSS)
+                                    preview_styles_added = True
+
                             with st.expander(f"Learn more about {doc_slug}", expanded=False):
                                 st.markdown(
                                     markdown_text,

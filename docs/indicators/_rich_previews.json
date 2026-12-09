@@ -1,0 +1,49 @@
+{
+  "schema_version": 1,
+  "definitions": {
+    "ADX": {
+      "title": "Average Directional Index (ADX)",
+      "measures": "Strength of a directional price trend, regardless of whether price rises or falls. The +DI and −DI lines provide directional context.",
+      "sources": [
+        "docs/indicators/ADX.md — ADX Signal Summary; ADX(14) — Brief Overview (verified normalized source SHA-256 prefix 441d0e3a4c46)."
+      ]
+    },
+    "MFI": {
+      "title": "Money Flow Index (MFI)",
+      "measures": "The balance of positive and negative price-and-volume-weighted money flow over the selected lookback. It estimates classified pressure, not actual cash inflows or outflows.",
+      "sources": [
+        "docs/indicators/MFI.md — MFI Brief Overview and Calculation / The Simplest Mental Model (verified normalized source SHA-256 prefix d1cf6f99a60c)."
+      ]
+    }
+  },
+  "relationships": {
+    "WILLR": {
+      "ADX": {
+        "why": "WILLR can remain near an extreme during a strong directional move. ADX adds trend-strength information that WILLR alone does not measure.",
+        "look_for": "Check whether strong trend pressure may explain persistent overbought or oversold positioning. Use +DI and −DI to distinguish which side is in control.",
+        "sources": [
+          "docs/indicators/WILLR.md — WILLR Use with; safeguards and limitations under WILLR Value-added Use Complementary Indicators and Safeguards (uploaded snapshot 3265a957dd1b; verify current guide before authoring changes).",
+          "docs/indicators/ADX.md — ADX Signal Summary (441d0e3a4c46)."
+        ]
+      },
+      "MFI": {
+        "why": "MFI adds volume-weighted money-flow pressure to WILLR's relative position within its recent high-low range.",
+        "look_for": "Compare the latest WILLR and price movement with MFI pressure. Does the participation evidence support or contradict the apparent improvement or deterioration?",
+        "sources": [
+          "docs/indicators/WILLR.md — WILLR Use with (uploaded snapshot 3265a957dd1b; verify current guide before authoring changes).",
+          "docs/indicators/MFI.md — MFI Brief Overview and Calculation / The Simplest Mental Model (d1cf6f99a60c)."
+        ]
+      }
+    },
+    "MFI": {
+      "ADX": {
+        "why": "MFI extremes can persist during strong trends. ADX helps distinguish strong directional conditions from weaker or range-bound conditions.",
+        "look_for": "Check whether an oversold or overbought MFI reading occurs during a strong trend. Use DI leadership to identify whether buyers or sellers are in control.",
+        "sources": [
+          "docs/indicators/MFI.md — Useful Complementary Indicators and the regime cross-check immediately below its table (d1cf6f99a60c).",
+          "docs/indicators/ADX.md — ADX Signal Summary (441d0e3a4c46)."
+        ]
+      }
+    }
+  }
+}
